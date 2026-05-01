@@ -1,0 +1,311 @@
+---
+title: "willow_creek_hab_analysis"
+author: "Danny Duncan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+
+library(AOI)
+library(viridis)
+library(rstac) # STAC API
+library(purrr) # Quick list manipulation
+library(terra) # Raster Data handling
+library(sf) # Vector data processing
+library(mapview) # Rapid Interactive visualization
+library(future.apply) # Parallelization for quick asset downloads
+library(progressr) # Progress bar for parallel processing
+library(maptiles) # For downloading static satellite basemaps
+```
+
+## Step 1: AOI identification
+```{r}
+## Use interactive drawing tool to create AOI polygon around reservoir
+# aoi_draw()
+
+basemap_aoi <- read_sf("aoi_draw/willowcreekres_bbox.gpkg")
+reservoir_aoi <- read_sf("aoi_draw/reservoir_aoi.gpkg")
+
+mapview(reservoir_aoi)
+
+basemap_bbox <- st_bbox(basemap_aoi)
+aoi_bbox <- st_bbox(reservoir_aoi)
+```
+
+## Step 2: Temporal identification
+```{r}
+temporal_range <- c("2018-06-01/2018-09-30",
+                    "2019-06-01/2019-09-30",
+                    "2020-06-01/2020-09-30",
+                    "2021-06-01/2021-09-30",
+                    "2022-06-01/2022-09-30",
+                    "2023-06-01/2023-09-30")
+```
+
+## Step 3: Identifying the relevant images
+```{r}
+# Wrapper function to search by different temporal ranges
+get_stac_items <- function(date_string, boundbox = aoi_bbox) {
+  tryCatch({
+    # Initialize connection with MPC STAC API
+    res <- stac("https://planetarycomputer.microsoft.com/api/stac/v1") %>%
+      stac_search(
+        # Search for sentinel 2 L2A products
+        collections = "sentinel-2-l2a",
+        datetime = date_string,
+        bbox = as.numeric(boundbox) # Ensure it's an unnamed numeric vector
+      ) %>%
+      get_request()
+    # Only attempt to sign if items were actually found.
+    # items_sign() crashes with a text/plain error if it receives an empty ItemCollection
+    if (length(res$features) > 0) {
+      res <- items_sign(res, sign_planetary_computer())
+    }
+    
+    return(res)
+  },
+  # Error handling if no data is found for a given temporal range
+  error = function(e) {
+    message(paste("Error fetching data for range:", date_string, "-", e$message))
+    return(NULL)
+  })
+}
+
+# Map through temporal ranges
+stac_results_list <- map(
+  temporal_range, 
+  ~get_stac_items(.x))
+
+# Create list with year annotation
+stac_list <- list(
+  "2018" = stac_results_list[[1]],
+  "2019" = stac_results_list[[2]],
+  "2020" = stac_results_list[[3]],
+  "2021" = stac_results_list[[4]],
+  "2022" = stac_results_list[[5]],
+  "2023" = stac_results_list[[6]]
+)
+```
+
+## Step 4: Downloading the relevant assets
+
+Identify bands required for NDCI
+```{r}
+# Bands required for NDCI
+bands <- c("SCL", "B03", "B04", "B05", "B08")
+```
+
+Download all S2 imagery for all temporal ranges
+```{r}
+# Define function to download clear, daytime images
+download_images <- function(stac_list_obj, out_dir = "data") {
+  if (!dir.exists(out_dir)) {
+    dir.create(out_dir)
+  }
+  # Flatten the list of collections into a single list of features
+  all_features <- unlist(lapply(stac_list_obj, function(x) x$features), recursive = FALSE)
+  
+  with_progress({
+    p <- progressor(along = all_features)
+    
+    for (item in all_features) {
+      p() # Update progress bar
+      tryCatch({
+        item_id <- item$id
+        item_dir <- file.path(out_dir, item_id)
+        if (!dir.exists(item_dir)) dir.create(item_dir, recursive = TRUE)
+        
+        # Ensure B03 (10m resolution) is processed first to serve as the reference extent
+        process_bands <- c("B03", setdiff(bands, "B03"))
+        ref_raster <- NULL
+        
+        for (b in process_bands) {
+          out_path <- file.path(item_dir, paste0(b, ".tif"))
+          
+          if (!file.exists(out_path)) {
+            href <- item$assets[[b]]$href
+            if (is.null(href)) next
+            
+            # Use GDAL virtual file system to read the remote asset
+            r <- rast(paste0("/vsicurl/", href))
+            
+            # Project the global reservoir_aoi to match raster CRS
+            aoi_proj <- st_transform(reservoir_aoi, crs(r))
+            
+            # Crop and mask the image locally before saving
+            r_crop <- crop(r, vect(aoi_proj))
+            r_mask <- mask(r_crop, vect(aoi_proj))
+            
+            # Align all bands to perfectly match the reference raster (B03) in extent and resolution
+            if (is.null(ref_raster)) {
+              ref_raster <- r_mask
+            } else {
+              # Resample to match reference precisely (nearest neighbor to preserve categorical SCL values)
+              r_mask <- resample(r_mask, ref_raster, method="near")
+            }
+            
+            # Save the cropped/masked raster locally
+            writeRaster(r_mask, out_path, overwrite = TRUE)
+          } else {
+            # Load existing reference raster if it was already downloaded
+            if (is.null(ref_raster)) {
+              ref_raster <- rast(out_path)
+            }
+          }
+        }
+      }, error = function(e) {
+        warning(paste("Error processing item", item$id, ":", e$message))
+      })
+    }
+  })
+}
+
+# Execute the function
+download_images(stac_list)
+```
+
+## Step 5: NDCI Processing
+```{r}
+# List all raster files within the data directory and all sub-directories.
+ras_files <- list.files("data", 
+                        pattern = "\\.tif$", 
+                        recursive = TRUE, 
+                        full.names = TRUE)
+
+# Since .tif files in each sub-directory are named the same, we'll split them based on the sub-directory, then process each set of rasters together (i.e. SCL, B03, B04, B05, B08 for a single image for each sub-directory)
+ras_split <- split(ras_files, dirname(ras_files))
+
+ras_split <- lapply(ras_split, function(x) {
+  setNames(x, tools::file_path_sans_ext(basename(x)))
+})
+
+# Create a raster stack for each date
+generate_ras_stack <- function(ras_paths) {
+  tryCatch({
+    # Load rasters and stack them
+    ras_list <- lapply(bands, function(b) {
+      if (b %in% names(ras_paths)) {
+        rast(ras_paths[[b]])
+      } else {
+        stop(paste("Missing band", b, "in paths"))
+      }
+    })
+    names(ras_list) <- bands
+    do.call(c, ras_list)
+  }, error = function(e) {
+    warning(paste("Error generating raster stack:", e$message))
+    return(NULL)
+  })
+}
+
+# Create a function that generates a raster stack for each set from ras_split, with the output named as the YYYYMMDD of the image
+generate_all_stacks <- function(ras_split) {
+  stacks <- list()
+  for (name in names(ras_split)) {
+    ras_paths <- ras_split[[name]]
+    stack <- generate_ras_stack(ras_paths)
+    if (!is.null(stack)) {
+      # Use the full unique directory name to prevent overwriting images from the same date
+      stacks[[name]] <- stack
+    }
+  }
+  return(stacks)
+}
+
+# Function to calculate and map NDCI time series for all stacks
+map_ndci_timeseries <- function(all_stacks, cloud_threshold = 0.01) {
+  ndci_list <- lapply(names(all_stacks), function(item_name) {
+    stack <- all_stacks[[item_name]]
+    
+    # Calculate NDCI: (B05 - B04) / (B05 + B04)
+    ndci <- (stack$B05 - stack$B04) / (stack$B05 + stack$B04)
+    
+    # Extract date from the directory name for cleaner plot titles
+    date_str <- sub(".*?(\\d{8}).*", "\\1", item_name)
+    names(ndci) <- date_str
+    
+    # Cloud filtering
+    if ("SCL" %in% names(stack)) {
+      # 1. Cloud Filtering: Check fraction of cloud/shadow pixels (Classes 3, 8, 9, 10)
+      scl_vals <- values(stack$SCL, mat = FALSE)
+      scl_vals <- scl_vals[!is.na(scl_vals)]
+      
+      if (length(scl_vals) > 0) {
+        cloud_pixels <- sum(scl_vals %in% c(3, 8, 9, 10))
+        cloud_fraction <- cloud_pixels / length(scl_vals)
+        
+        # If the image is too cloudy over the reservoir, drop it entirely
+        if (cloud_fraction > cloud_threshold) {
+          return(NULL)
+        }
+      }
+    }
+    
+    # 2. Water Masking: Mask NDCI to water pixels only using NDWI
+    # NDWI = (Green - NIR) / (Green + NIR) -> (B03 - B08) / (B03 + B08)
+    ndwi <- (stack$B03 - stack$B08) / (stack$B03 + stack$B08)
+    water_mask <- ndwi > 0.1
+    ndci <- mask(ndci, water_mask, maskvalues = FALSE)
+    
+    return(ndci)
+  })
+  
+  # Remove any NULL elements (images dropped due to high cloud coverage)
+  ndci_list <- Filter(Negate(is.null), ndci_list)
+  
+  if (length(ndci_list) == 0) {
+    warning("No images met the cloud threshold criteria.")
+    return(NULL)
+  }
+  
+  # Combine all individual NDCI rasters into a single timeseries SpatRaster
+  ndci_timeseries <- do.call(c, ndci_list)
+  
+  # Calculate summary statistics (min, max, mean) for each date
+  ndci_stats <- global(ndci_timeseries, fun = c("min", "max", "mean"), na.rm = TRUE)
+  ndci_stats$date <- names(ndci_timeseries)
+  
+  # Convert to tibble and reorder so 'date' is the first column
+  ndci_stats_tbl <- tibble::as_tibble(ndci_stats)[, c("date", "min", "max", "mean")]
+  
+  cat("\n--- NDCI Summary Statistics ---\n")
+  print(ndci_stats_tbl)
+  
+  # Download satellite basemap matching the exact spatial extent of the basemap_aoi
+  cat("\nDownloading satellite basemap tiles...\n")
+  # Project basemap_aoi to match the NDCI raster's Coordinate Reference System
+  basemap_aoi_proj <- sf::st_transform(basemap_aoi, terra::crs(ndci_timeseries))
+  basemap <- maptiles::get_tiles(basemap_aoi_proj, provider = "Esri.WorldImagery", crop = TRUE, zoom = 14)
+  
+  # Plot each timeseries layer on its own separate plot over the basemap
+  for (i in seq_len(nlyr(ndci_timeseries))) {
+    # 1. Plot the high-res satellite basemap first
+    plotRGB(basemap, axes = TRUE, main = names(ndci_timeseries)[i])
+    
+    # 2. Overlay the NDCI raster (NA land/cloud pixels are fully transparent)
+    plot(ndci_timeseries[[i]], 
+         col = colorRampPalette(c("dodgerblue", "lightgreen", "yellow", "red"))(256),
+         range = c(-1, 1), # Fix range so colors mean the same thing across all dates
+         add = TRUE,
+         legend = TRUE) # Ensure the color scale legend still draws
+  }
+       
+  return(list(
+    timeseries = ndci_timeseries,
+    stats = ndci_stats_tbl
+  ))
+}
+
+# Generate all stacks from local files
+all_stacks <- generate_all_stacks(ras_split)
+
+# Calculate and map the NDCI timeseries, filtering out images with >1% cloud coverage over the reservoir
+ndci_results <- map_ndci_timeseries(all_stacks, cloud_threshold = 0.01)
+
+# Extract the timeseries raster and the stats tibble
+ndci_ts <- ndci_results$timeseries
+ndci_stats_tbl <- ndci_results$stats
+
+```
+
